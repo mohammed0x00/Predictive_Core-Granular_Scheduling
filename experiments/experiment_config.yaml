@@ -1,0 +1,45 @@
+repetitions: 5
+base_seed: 252
+
+scenarios:
+  - light_load
+  - moderate_load
+  - high_load
+  - sudden_burst
+  - sustained_burst
+  - diurnal_spike
+  - multi_tenant_contention
+  - core_constrained
+
+schedulers:
+  - round_robin
+  - least_loaded
+  - reactive_autoscaling
+  - static_warm_pool
+  - pcg_s
+
+simulation:
+  num_nodes: 4
+  cores_per_node: 4
+  duration: 120.0
+  idle_cost_per_container_second: 0.002
+  sla_latency_threshold: 1.0
+  node_memory_mb: 4096
+
+scheduler:
+  initial_warm_per_function_per_node: 1
+  static_warm_per_function_per_node: 2
+  reactive_threshold_seconds: 0.35
+  reactive_utilization_threshold: 0.75
+  reactive_scale_step: 3
+  reactive_max_warm_per_function: 64
+  control_interval: 5.0
+  alpha: 0.55
+  prediction_window: 5.0
+  kappa: 1.5
+  max_warm_containers: 96
+  cold_start_target: 0.01
+  slack_delta: 2.0
+  gamma_utilization: 1.0
+  gamma_predicted_load: 0.05
+  gamma_cold_start: 0.75
