@@ -28,6 +28,12 @@ class Invocation:
     cold_start_time: float
     tenant_id: str = "tenant-a"
     workload_class: str = "default"
+    sla_threshold: Optional[float] = None
+    """Per-invocation SLA latency threshold in seconds. None means "use the
+    simulation-wide default" (SimulationConfig.sla_latency_threshold); set
+    explicitly for mixed-SLA workloads where different traffic classes carry
+    different latency objectives (e.g. mixed_sla: 0.5s for latency-critical
+    traffic, 5.0s for batch-tolerant traffic)."""
 
 
 @dataclass
@@ -59,6 +65,10 @@ class SchedulingDecision:
     node_id: int
     core_id: int
     score: float = 0.0
+    cores_evaluated: int = 1
+    """Number of candidate cores the scheduler actually compared in order to
+    reach this decision; used to scale the modeled scheduling overhead
+    (RR evaluates 1, greedy/least-loaded policies evaluate all cores)."""
 
 
 @dataclass
@@ -81,6 +91,10 @@ class InvocationResult:
     node_id: int
     core_id: int
     scheduler_overhead_seconds: float
+    network_delay_seconds: float = 0.0
+    image_pull_penalty_seconds: float = 0.0
+    sla_threshold: float = 1.0
+    sla_violation: bool = False
 
 
 @dataclass(frozen=True)

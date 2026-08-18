@@ -59,6 +59,19 @@ def poisson_quantile(mean: float, probability: float) -> int:
     return k
 
 
+def multiplicative_lognormal_noise(rng: np.random.Generator, value: float, std: float) -> float:
+    """Apply zero-mean-in-log multiplicative noise to a nonnegative measurement.
+
+    Used to turn a perfectly-observed telemetry count/rate into a noisy one:
+    value * exp(N(0, std)). std=0 returns value unchanged (perfect telemetry).
+    """
+
+    if std <= 0.0:
+        return value
+    factor = float(rng.lognormal(mean=0.0, sigma=std))
+    return max(0.0, value * factor)
+
+
 def write_csv(path: str | os.PathLike[str], rows: Iterable[Mapping[str, object]], fieldnames: Sequence[str]) -> None:
     ensure_dir(Path(path).parent)
     with open(path, "w", newline="", encoding="utf-8") as handle:

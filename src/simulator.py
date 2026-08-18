@@ -14,7 +14,14 @@ class ServerlessSimulator:
     Arrivals are processed chronologically. Each CPU core owns an availability
     timestamp, so assigning an invocation to a busy core naturally creates
     queueing delay on that core. Cold-start delay is added to the occupied
-    interval when the selected node has no idle warm container for the function.
+    interval when the selected node has no idle warm container for the
+    function. On top of the core queueing model, three further latency
+    contributors are layered in (each independently toggle-able via
+    SimulationConfig, see idealized_simulation_config): a deterministic,
+    complexity-scaled scheduling-decision overhead; a network/control-plane
+    dispatch delay that grows with cluster-wide concurrency; and a one-time
+    image-pull penalty the first time a given (node, function) pair cold
+    starts.
     """
 
     def __init__(self, config: SimulationConfig):
@@ -41,6 +48,7 @@ class ServerlessSimulator:
             nodes=nodes,
         )
         scheduler.initialize(state)
+        num_functions = max(1, len(workload.function_profiles))
 
         invocation_results: List[InvocationResult] = []
         for invocation in workload.invocations:
@@ -53,15 +61,39 @@ class ServerlessSimulator:
 
             overhead_started = time.perf_counter()
             decision = scheduler.select_core(invocation, state)
-            overhead_seconds = time.perf_counter() - overhead_started
+            _wall_clock_overhead = time.perf_counter() - overhead_started  # diagnostic only; see modeled_overhead
 
             core = state.get_core(decision.node_id, decision.core_id)
-            start_time = max(invocation.arrival_time, core.available_at)
+
+            # Cold/warm classification happens at the pre-dispatch-delay
+            # ready time, so the (small) modeled overhead/network terms
+            # below cannot themselves flip a request from warm to cold --
+            # they only add latency on top, matching how real schedulers
+            # cannot know their own dispatch cost before deciding.
+            core_ready_time = max(invocation.arrival_time, core.available_at)
+            warm_used = state.warm_available_at(decision.node_id, invocation.function_id, core_ready_time) > 0
+            cold_start = not warm_used
+
+            function_term = (
+                self.config.per_function_state_overhead_s * num_functions
+                if getattr(scheduler, "uses_predictive_state", False)
+                else 0.0
+            )
+            modeled_overhead = self.config.per_core_eval_overhead_s * decision.cores_evaluated + function_term
+            concurrency_fraction = state.busy_core_fraction(invocation.arrival_time)
+            network_delay = self.config.network_base_latency_s + self.config.network_contention_coeff_s * concurrency_fraction
+            dispatch_delay = modeled_overhead + network_delay
+
+            start_time = core_ready_time + dispatch_delay
             waiting_time = start_time - invocation.arrival_time
 
-            warm_used = state.warm_available_at(decision.node_id, invocation.function_id, start_time) > 0
-            cold_start = not warm_used
-            realized_cold_start = invocation.cold_start_time if cold_start else 0.0
+            profile = workload.function_profiles[invocation.function_id]
+            image_penalty = (
+                state.image_pull_penalty(decision.node_id, invocation.function_id, profile, self.config.image_pull_penalty_s)
+                if cold_start
+                else 0.0
+            )
+            realized_cold_start = (invocation.cold_start_time + image_penalty) if cold_start else 0.0
             finish_time = start_time + realized_cold_start + invocation.execution_time
             latency = waiting_time + realized_cold_start + invocation.execution_time
 
@@ -76,6 +108,10 @@ class ServerlessSimulator:
                 node_id=decision.node_id,
                 function_id=invocation.function_id,
                 warm_used=warm_used,
+            )
+
+            sla_threshold = (
+                invocation.sla_threshold if invocation.sla_threshold is not None else self.config.sla_latency_threshold
             )
 
             invocation_results.append(
@@ -95,7 +131,11 @@ class ServerlessSimulator:
                     latency=latency,
                     node_id=decision.node_id,
                     core_id=decision.core_id,
-                    scheduler_overhead_seconds=overhead_seconds,
+                    scheduler_overhead_seconds=modeled_overhead,
+                    network_delay_seconds=network_delay,
+                    image_pull_penalty_seconds=image_penalty,
+                    sla_threshold=sla_threshold,
+                    sla_violation=latency > sla_threshold,
                 )
             )
 

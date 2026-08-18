@@ -25,30 +25,46 @@ This simulator was developed to evaluate the **Predictive CPU-core Guided Schedu
 
 ```text
 .
+├── data/
+│   ├── azure_functions_2019_sample_invocations.csv   # real trace sample (bundled)
+│   └── azure_functions_2019_sample_durations.csv     # real trace sample (bundled)
+│
+├── scripts/
+│   └── fetch_azure_trace.py     # reproduces data/*.csv from the full public dataset
+│
 ├── experiments/
-│   ├── experiment_config.yaml
-│   └── run_all_experiments.py
+│   ├── experiment_config.yaml   # reference/documentation of CLI defaults
+│   ├── run_all_experiments.py   # main/ablation/realism/sensitivity/2D-sweep orchestration
+│   ├── generate_plots.py        # every figure in the paper; see its module docstring
+│   │                             # for the full figure -> input CSV -> output PNG manifest
+│   └── prototype_validation.py  # real-process trace-driven validation
 │
 ├── gui/
 │   ├── app.py
 │   └── static/
 │
 ├── src/
-│   ├── config.py
-│   ├── metrics.py
+│   ├── config.py         # SimulationConfig / SchedulerConfig, incl. 6 realism knobs
+│   ├── metrics.py         # per-run + aggregated (mean/SD/SEM/95% CI) metrics
 │   ├── models.py
-│   ├── schedulers.py
+│   ├── schedulers.py      # RR/LL/RA/SWP/HHP/MPC/PCG-S + 4 PCG-S ablations
 │   ├── simulator.py
+│   ├── azure_trace.py     # loads data/*.csv into a Workload (real trace replay)
 │   ├── utils.py
-│   └── workloads.py
+│   └── workloads.py       # 10 synthetic scenarios + azure_trace
 │
 ├── tests/
 │   ├── conftest.py
 │   ├── test_metrics.py
 │   ├── test_schedulers.py
-│   └── test_workloads.py
+│   ├── test_workloads.py
+│   ├── test_azure_trace.py
+│   └── test_prototype_and_sweeps.py
 │
-└── results/
+├── results/    # CSVs (generated; see "Reproducing everything" below)
+├── plots/      # PNGs (generated; see generate_plots.py's manifest)
+├── REVIEW_RESPONSE.md   # maps each review comment to code/experiments/paper sections
+└── README.md
 ```
 
 ---
@@ -63,7 +79,11 @@ The simulator currently supports the following scheduling strategies:
 | `least_loaded` | Assigns invocations to the least loaded core |
 | `reactive_autoscaling` | Dynamically adjusts warm containers based on observed utilization |
 | `static_warm_pool` | Maintains a fixed warm-container pool |
-| `pcg_s` | Predictive CPU-core Guided Scheduling strategy |
+| `hint_prewarming` | History-hint pre-warmer (flat trailing-window rate, node-level), in the spirit of Bermbach et al. -- see paper Sec. IV-B for exactly what is real vs. simplified |
+| `mpc_scheduler` | Damped-trend receding-horizon controller, in the spirit of Nguyen et al.'s MPC scheduler -- see paper Sec. IV-B |
+| `pcg_s` | Predictive Core-Granular Scheduling strategy (this paper's contribution) |
+
+Four additional single-component ablations of `pcg_s` are also available for the component-contribution study: `pcgs_no_ewma`, `pcgs_no_quantile`, `pcgs_no_safety_margin`, `pcgs_queue_only` (see `src/schedulers.py::ablation_scheduler_names()`).
 
 ---
 
@@ -134,30 +154,137 @@ cd pcgs-serverless-simulator
 ### Install Dependencies
 
 ```bash
-pip install -r requirements.txt
-```
-
-If a `requirements.txt` file is not yet available, install the common dependencies manually:
-
-```bash
 pip install numpy pandas matplotlib pyyaml pytest
 ```
 
+(`pandas` and `pyyaml` are not required by the core simulator/experiment
+code but are commonly useful for inspecting the CSV/YAML outputs; the
+hard requirements are `numpy` and `matplotlib`.)
+
 ---
 
-## Running the Simulator
+## Reproducing everything: exact commands
 
-### Execute Full Experiment Suite
+All commands below assume you are in the repository root. Every experiment
+script writes to `results/`, and `generate_plots.py` reads only from
+`results/` and writes only to `plots/` -- so figures can always be
+regenerated from the CSVs without re-running any simulation.
+
+### 1. Run tests
 
 ```bash
-python experiments/run_all_experiments.py
+python -m pytest tests/ -q
 ```
 
-This runs all configured scenarios and schedulers defined in:
+### 2. Main comparison (7 schedulers x 10 scenarios)
 
-```text
-experiments/experiment_config.yaml
+```bash
+python experiments/run_all_experiments.py --skip-ablation --skip-realism \
+    --skip-realism-decomp --skip-sensitivity --skip-2d-sweeps --skip-plots
 ```
+Writes `results/raw_results.csv` and `results/aggregated_results.csv`
+(includes the two predictive baselines HHP and MPC alongside RR/LL/RA/SWP/PCG-S --
+there is no separate "predictive baselines" command; they are part of the
+main battery by design, see paper Sec. IV-B).
+
+### 3. Ablation study (PCG-S + 4 single-component ablations)
+
+```bash
+python experiments/run_all_experiments.py --skip-main --skip-realism \
+    --skip-realism-decomp --skip-sensitivity --skip-2d-sweeps --skip-plots
+```
+Writes `results/ablation_raw_results.csv` / `ablation_aggregated_results.csv`.
+
+### 4. Realism-impact battery (idealized vs. realistic, all-vs-all)
+
+```bash
+python experiments/run_all_experiments.py --skip-main --skip-ablation \
+    --skip-realism-decomp --skip-sensitivity --skip-2d-sweeps --skip-plots
+```
+Writes `results/realism_raw_results.csv` / `realism_aggregated_results.csv`.
+
+### 5. Realism decomposition (each of the 6 extensions individually + all)
+
+```bash
+python experiments/run_all_experiments.py --skip-main --skip-ablation \
+    --skip-realism --skip-sensitivity --skip-2d-sweeps --skip-plots
+```
+Writes `results/realism_decomposition_raw_results.csv` /
+`realism_decomposition_aggregated_results.csv`.
+
+### 6. Parameter sensitivity: 1D sweep + 2D heatmaps
+
+```bash
+python experiments/run_all_experiments.py --skip-main --skip-ablation \
+    --skip-realism --skip-realism-decomp --skip-plots
+```
+Writes `results/pcgs_sensitivity_results.csv` (1D, 6 parameters x 5 values)
+and `results/pcgs_2d_sensitivity_results.csv` (2D grids: `alpha x kappa`,
+`cold_start_target x control_interval`).
+
+### 7. Real-process prototype validation (Comment 2 / Comment 1 of the follow-up review)
+
+```bash
+python experiments/prototype_validation.py
+```
+Takes about 2 minutes wall-clock (it replays the full 2,440-invocation
+`sudden_burst` trace paced to real inter-arrival gaps, once per policy).
+Writes `results/prototype_spawn_overhead.csv` and
+`results/prototype_validation_results.csv`. See the module docstring for
+exactly what this does and does not validate (it is **not** Knative,
+OpenFaaS, or a real serverless deployment).
+
+### 8. Real trace-driven validation (Azure Functions 2019)
+
+The bundled sample in `data/` is already real, downloaded, verified data --
+you do not need network access to use it. To reproduce it from scratch
+(or extend it: more functions, a different day/window):
+
+```bash
+python scripts/fetch_azure_trace.py           # re-derives data/*.csv from the public archive
+```
+
+To run the scheduler comparison against it (~4 minutes wall-clock per
+repetition; the script below runs 1):
+
+```bash
+python experiments/run_all_experiments.py --skip-main --skip-ablation \
+    --skip-realism --skip-realism-decomp --skip-sensitivity --skip-2d-sweeps \
+    --skip-plots --run-azure-trace --azure-trace-repetitions 1
+```
+Writes `results/azure_trace_raw_results.csv` /
+`azure_trace_aggregated_results.csv`. The paper's reported N=5 result can be
+reproduced by running the command above 5 times with `--base-seed` left at
+its default (each run advances the seed automatically) or by increasing
+`--azure-trace-repetitions` in one call if your environment allows longer
+single invocations.
+
+### 9. Regenerate every figure in the paper
+
+```bash
+python experiments/generate_plots.py
+```
+Reads whichever of the CSVs above are present in `results/` and writes the
+matching PNGs to `plots/`. See the manifest at the top of
+`experiments/generate_plots.py` for the exact figure -> input CSV -> output
+file mapping for every figure used in the paper -- there is no figure in the
+paper without a corresponding entry there.
+
+### Everything at once (long-running)
+
+```bash
+python experiments/run_all_experiments.py            # main + ablation + realism +
+                                                       # realism-decomp + sensitivity + 2D + plots
+python experiments/prototype_validation.py            # + real-process prototype
+python experiments/run_all_experiments.py --skip-main --skip-ablation --skip-realism \
+    --skip-realism-decomp --skip-sensitivity --skip-2d-sweeps --run-azure-trace \
+    --azure-trace-repetitions 5                        # + real-trace battery (slow: ~20 min)
+python experiments/generate_plots.py                   # regenerate all figures from final CSVs
+```
+
+Run `python experiments/run_all_experiments.py --help` for the full flag
+list (repetition counts, `--quick` for a fast low-repetition iteration
+pass, `--scenarios` to restrict to a subset, etc).
 
 ---
 
@@ -179,14 +306,14 @@ The GUI allows you to:
 
 ---
 
-## Experiment Configuration
+## Simulation Configuration Reference
 
-The simulator uses YAML-based experiment configuration.
-
-Example:
+`experiments/experiment_config.yaml` documents (it is not directly loaded;
+`run_all_experiments.py` is driven by CLI flags -- see `--help`) the default
+values every experiment above resolves to:
 
 ```yaml
-repetitions: 5
+repetitions: 40
 base_seed: 252
 
 simulation:
@@ -194,6 +321,15 @@ simulation:
   cores_per_node: 4
   duration: 120.0
 ```
+
+`SimulationConfig` (`src/config.py`) also exposes six realism knobs --
+`warm_pool_provision_delay`, `telemetry_noise_std`, `image_pull_penalty_s`,
+`network_base_latency_s` / `network_contention_coeff_s`,
+`memory_pressure_enabled`, and `per_core_eval_overhead_s` /
+`per_function_state_overhead_s` -- all on by default. Use
+`idealized_simulation_config()` to construct a config with every extension
+disabled (the original optimistic model), used for the idealized-vs-realistic
+comparison and the realism decomposition.
 
 ### Available Scenarios
 
@@ -206,7 +342,36 @@ simulation:
 | `sustained_burst` | Long burst intervals |
 | `diurnal_spike` | Time-varying workload behavior |
 | `multi_tenant_contention` | Multi-tenant interference scenario |
-| `core_constrained` | Limited CPU-core environment |
+| `core_constrained` | Limited CPU-core environment (runs on a 2-node x 3-core cluster) |
+| `flash_crowd` | Three short, extreme-amplitude bursts ($10\times$ baseline) |
+| `mixed_sla` | Latency-critical (0.5s SLA) + batch-tolerant (5.0s SLA) traffic classes |
+| `azure_trace` | Real Microsoft Azure Functions 2019 trace replay (8 real functions, 90-min window; runs on a 7-node x 5-core cluster with a larger per-node memory budget -- see paper Sec. VI-E for why) |
+
+---
+
+## What is synthetic vs. real vs. a real deployment
+
+This project produces four categorically different kinds of evidence, and
+the paper is careful to label every result with which one it is:
+
+1. **Synthetic discrete-event simulation** (10 scenarios in the table
+   above except `azure_trace`) -- arrival processes and service-time
+   distributions are generated from parametric models (Poisson /
+   inhomogeneous-Poisson arrivals, Gamma execution/cold-start times); this
+   is the primary evaluation vehicle for statistical power (N=40-200).
+2. **Trace-driven simulation** (`azure_trace` scenario) -- the same
+   discrete-event simulator, but arrival timing and execution-time
+   distributions are taken from real, published Azure Functions 2019 data
+   rather than a parametric model; cold-start time still uses this paper's
+   synthetic model (the public dataset does not include it).
+3. **Multiprocessing prototype** (`experiments/prototype_validation.py`) --
+   real OS processes, real wall-clock measurements, on this project's own
+   sandbox hardware. Validates the *direction* of the warm/cold effect on
+   physical timings; explicitly not a container runtime.
+4. **Actual serverless deployment** (e.g., Knative, OpenFaaS, AWS Lambda) --
+   **not performed in this project.** Every claim in the paper about "real"
+   evidence refers to (2) or (3) above, never to (4); Section VIII-A
+   (Limitations) states this explicitly.
 
 ---
 
@@ -297,8 +462,8 @@ Potential extensions include:
 
 - GPU-aware scheduling
 - Energy-aware scheduling policies
-- Kubernetes integration
-- Real trace replay support
+- Kubernetes/Knative or OpenFaaS deployment (see README "What is synthetic vs. real vs. a real deployment" -- not yet performed in this project)
+- Cross-function memory-aware warm-pool coordination (motivated directly by the multi-tenant finding in paper Sec. VII-D/VII-H)
 - Distributed execution
 - Heterogeneous node modeling
 - Reinforcement-learning-based scheduling

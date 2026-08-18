@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import statistics
 from dataclasses import asdict
 from pathlib import Path
@@ -28,6 +29,8 @@ METRIC_FIELDS = [
     "sla_violation_rate",
     "total_completed_invocations",
     "scheduler_overhead_us",
+    "network_delay_us",
+    "image_pull_penalty_ms",
 ]
 
 
@@ -42,10 +45,22 @@ def compute_metrics(
     waits = [item.waiting_time for item in results]
     executions = [item.execution_time for item in results]
     overheads = [item.scheduler_overhead_seconds for item in results]
+    network_delays = [item.network_delay_seconds for item in results]
+    image_penalties = [item.image_pull_penalty_seconds for item in results]
     completed = len(results)
 
     def mean(values: List[float]) -> float:
         return float(statistics.fmean(values)) if values else 0.0
+
+    # sla_violation is computed per-invocation in the simulator against each
+    # invocation's own threshold (which may differ within a run, e.g. the
+    # mixed_sla scenario's latency-critical vs. batch-tolerant classes);
+    # falls back to the flat comparison for any pre-existing results that
+    # lack the field.
+    if results:
+        violations = sum(1 for item in results if getattr(item, "sla_violation", item.latency > sla_latency_threshold))
+    else:
+        violations = 0
 
     return {
         "scenario": output.scenario_name,
@@ -65,17 +80,28 @@ def compute_metrics(
         "avg_execution_time": mean(executions),
         "avg_utilization": output.utilization,
         "idle_warm_container_cost": output.idle_warm_cost,
-        "sla_violation_rate": (
-            sum(1 for item in results if item.latency > sla_latency_threshold) / completed
-            if completed
-            else 0.0
-        ),
+        "sla_violation_rate": (violations / completed) if completed else 0.0,
         "total_completed_invocations": completed,
         "scheduler_overhead_us": mean(overheads) * 1_000_000.0,
+        "network_delay_us": mean(network_delays) * 1_000_000.0,
+        "image_pull_penalty_ms": mean(image_penalties) * 1_000.0,
     }
 
 
 def aggregate_metrics(rows: Iterable[Mapping[str, float | int | str]]) -> List[Dict[str, float | str | int]]:
+    """Aggregate per-run metric rows into per-(scenario, scheduler) means.
+
+    For every metric this reports both the sample standard deviation
+    (run-to-run variability across independently-seeded repetitions -- a
+    property of the stochastic workload itself, which does not and should
+    not shrink simply by adding more repetitions) and the standard error of
+    the mean, std / sqrt(n) (the precision of the *reported mean*, which
+    does shrink with more repetitions and is the statistically appropriate
+    quantity to drive down when a reviewer asks for a tighter estimate; see
+    Section "Statistical Methodology"). A 95%-CI half-width (1.96 * SEM) is
+    also included for convenience.
+    """
+
     grouped: Dict[tuple[str, str], List[Mapping[str, float | int | str]]] = {}
     for row in rows:
         grouped.setdefault((str(row["scenario"]), str(row["scheduler"])), []).append(row)
@@ -90,8 +116,14 @@ def aggregate_metrics(rows: Iterable[Mapping[str, float | int | str]]) -> List[D
         }
         for metric in metric_names:
             values = [float(item[metric]) for item in items]
-            output[f"{metric}_mean"] = float(statistics.fmean(values)) if values else 0.0
-            output[f"{metric}_std"] = float(statistics.stdev(values)) if len(values) > 1 else 0.0
+            n = len(values)
+            mean_value = float(statistics.fmean(values)) if values else 0.0
+            std_value = float(statistics.stdev(values)) if n > 1 else 0.0
+            sem_value = std_value / math.sqrt(n) if n > 1 else 0.0
+            output[f"{metric}_mean"] = mean_value
+            output[f"{metric}_std"] = std_value
+            output[f"{metric}_sem"] = sem_value
+            output[f"{metric}_ci95"] = 1.959964 * sem_value
         aggregated.append(output)
     return aggregated
 
@@ -128,6 +160,10 @@ def export_invocation_results(path: str | Path, results: Iterable[InvocationResu
         "node_id",
         "core_id",
         "scheduler_overhead_seconds",
+        "network_delay_seconds",
+        "image_pull_penalty_seconds",
+        "sla_threshold",
+        "sla_violation",
     ]
     write_csv(path, rows, fieldnames)
 

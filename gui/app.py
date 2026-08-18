@@ -75,6 +75,8 @@ SCENARIOS = [
     "diurnal_spike",
     "multi_tenant_contention",
     "core_constrained",
+    "flash_crowd",
+    "mixed_sla",
 ]
 
 
