@@ -11,6 +11,10 @@ Produces (under --output-dir, default 'results/' and 'plots/'):
   results/workload_rate_trace.csv         one illustrative run's offered-load trace
   results/pcgs_arrival_rate_trace.csv     one illustrative PCG-S run's forecast trace
   results/pcgs_warm_pool_trace.csv        one illustrative PCG-S run's warm-pool trace
+  results/azure_trace_window_manifest.csv exact provenance/mapping for three Azure windows
+  results/paired_comparisons.csv          paired CIs, effect sizes, and focused tests
+  results/ablation_relative_changes.csv   four-metric percent change vs full PCG-S
+  results/scheduler_overhead_*.csv         actual wall-clock scalability benchmark
   plots/*.png                             all figures used in the paper
 
 Run `python3 experiments/run_all_experiments.py --help` for options; `--quick`
@@ -65,23 +69,28 @@ DEFAULT_SCENARIOS = [
 # core_constrained branch for the offered-load reasoning.
 SCENARIO_SIM_OVERRIDES: Dict[str, Dict[str, int]] = {
     "core_constrained": {"num_nodes": 2, "cores_per_node": 3},
-    # azure_trace replays 8 real, co-located functions (Section on trace
-    # validation); their combined real request volume needs more capacity
-    # than the 4-function synthetic multi-tenant scenario's node-memory
-    # budget was sized for (see paper: this is deliberately demonstrated,
-    # not hidden, as a smaller supplementary data point at the default
-    # 4096MB budget). duration is fixed by the real trace window (5400s =
-    # 90 real minutes), not the 120s used elsewhere.
-    "azure_trace": {"num_nodes": 7, "cores_per_node": 5, "node_memory_mb": 16384, "duration": 5400.0},
+    # Azure replays use 8 real, co-located functions on a capacity-matched
+    # 35-core cluster. Duration is taken from each Workload (three 20-minute
+    # representative windows), rather than repeated here.
+    "azure_trace": {"num_nodes": 7, "cores_per_node": 5, "node_memory_mb": 16384},
+    "azure_trace_low": {"num_nodes": 7, "cores_per_node": 5, "node_memory_mb": 16384},
+    "azure_trace_bursty": {"num_nodes": 7, "cores_per_node": 5, "node_memory_mb": 16384},
+    "azure_trace_high": {"num_nodes": 7, "cores_per_node": 5, "node_memory_mb": 16384},
 }
+
+AZURE_TRACE_SCENARIOS = ["azure_trace_low", "azure_trace_bursty", "azure_trace_high"]
 
 
 def _seed_for(base_seed: int, scenario: str, run_id: int, salt: int = 0) -> int:
     return base_seed + run_id * 1000 + stable_hash_int(scenario) % 997 + salt
 
 
-def _sim_config_for(scenario: str, template: SimulationConfig, seed: int) -> SimulationConfig:
+def _sim_config_for(
+    scenario: str, template: SimulationConfig, seed: int, workload_duration: float | None = None
+) -> SimulationConfig:
     overrides = SCENARIO_SIM_OVERRIDES.get(scenario, {})
+    if workload_duration is not None:
+        overrides = {**overrides, "duration": workload_duration}
     return replace(template, random_seed=seed, **overrides)
 
 
@@ -113,7 +122,7 @@ def run_battery(
         for run_id in range(repetitions):
             seed = _seed_for(base_seed, scenario, run_id)
             workload = build_named_workload(scenario, sim_template.duration, seed)
-            sim_config = _sim_config_for(scenario, sim_template, seed)
+            sim_config = _sim_config_for(scenario, sim_template, seed, workload.duration)
             for scheduler_name in scheduler_names:
                 scheduler = create_scheduler(scheduler_name, sched_config)
                 output = ServerlessSimulator(sim_config).run(workload, scheduler, scenario_name=scenario)
@@ -237,7 +246,7 @@ def run_sensitivity_study(
                 for run_id in range(repetitions):
                     seed = _seed_for(base_seed, f"{scenario}:{parameter}:{value}", run_id, salt=9_000_000)
                     workload = build_named_workload(scenario, sim_template.duration, seed)
-                    sim_config = _sim_config_for(scenario, sim_template, seed)
+                    sim_config = _sim_config_for(scenario, sim_template, seed, workload.duration)
                     scheduler = create_scheduler("pcg_s", sched_config)
                     output = ServerlessSimulator(sim_config).run(workload, scheduler, scenario_name=scenario)
                     row = compute_metrics(
@@ -301,7 +310,7 @@ def run_2d_sweep(sweep_name: str, repetitions: int, base_seed: int, sim_template
             for run_id in range(repetitions):
                 seed = _seed_for(base_seed, f"{sweep_name}:{x_value}:{y_value}", run_id, salt=13_000_000)
                 workload = build_named_workload(scenario, sim_template.duration, seed)
-                sim_config = _sim_config_for(scenario, sim_template, seed)
+                sim_config = _sim_config_for(scenario, sim_template, seed, workload.duration)
                 scheduler = create_scheduler("pcg_s", sched_config)
                 output = ServerlessSimulator(sim_config).run(workload, scheduler, scenario_name=scenario)
                 row = compute_metrics(
@@ -396,7 +405,7 @@ def export_illustrative_traces(output_dir: Path, sim_template: SimulationConfig,
     scenario = "sudden_burst"
     seed = _seed_for(base_seed, scenario, run_id=0, salt=1)
     workload = build_named_workload(scenario, sim_template.duration, seed)
-    sim_config = _sim_config_for(scenario, sim_template, seed)
+    sim_config = _sim_config_for(scenario, sim_template, seed, workload.duration)
     scheduler = create_scheduler("pcg_s", sched_config)
     output = ServerlessSimulator(sim_config).run(workload, scheduler, scenario_name=scenario)
 
@@ -435,6 +444,8 @@ def parse_args(argv=None):
     parser.add_argument("--run-azure-trace", action="store_true")
     parser.add_argument("--skip-prototype", action="store_true", help="Prototype validation is skipped by default (real-time-paced, ~2min); pass --run-prototype to include it.")
     parser.add_argument("--run-prototype", action="store_true")
+    parser.add_argument("--run-overhead", action="store_true", help="Run the actual scheduler-overhead/scalability benchmark.")
+    parser.add_argument("--skip-analysis", action="store_true", help="Skip paired statistics and derived summaries.")
     parser.add_argument("--skip-traces", action="store_true")
     parser.add_argument("--skip-plots", action="store_true")
     parser.add_argument("--scenarios", nargs="*", default=None)
@@ -513,11 +524,16 @@ def main(argv=None) -> None:
     if args.run_azure_trace and not args.skip_azure_trace:
         print("=== Azure Functions real-trace battery ===", flush=True)
         azure_rows = run_battery(
-            ["azure_trace"], default_scheduler_names(), args.azure_trace_repetitions, args.base_seed,
+            AZURE_TRACE_SCENARIOS, default_scheduler_names(), args.azure_trace_repetitions, args.base_seed,
             sim_template, sched_config, label="azure-trace",
         )
         export_metric_rows(output_dir / "azure_trace_raw_results.csv", azure_rows)
         export_aggregated_rows(output_dir / "azure_trace_aggregated_results.csv", aggregate_metrics(azure_rows))
+        from src.azure_trace import azure_trace_window_manifest
+        from src.utils import write_csv
+
+        manifest = azure_trace_window_manifest()
+        write_csv(output_dir / "azure_trace_window_manifest.csv", manifest, list(manifest[0]))
         print(f"  wrote {len(azure_rows)} raw rows")
 
     if not args.skip_traces:
@@ -529,6 +545,28 @@ def main(argv=None) -> None:
         import prototype_validation
 
         prototype_validation.run_validation(output_dir)
+
+    if args.run_overhead:
+        print("=== Actual scheduler overhead and scalability ===", flush=True)
+        import scheduler_overhead
+
+        overhead_args = ["--output-dir", str(output_dir)]
+        if args.quick:
+            overhead_args.append("--quick")
+        scheduler_overhead.main(overhead_args)
+
+    required_analysis_inputs = [
+        output_dir / "raw_results.csv",
+        output_dir / "aggregated_results.csv",
+        output_dir / "ablation_raw_results.csv",
+        output_dir / "azure_trace_raw_results.csv",
+        output_dir / "azure_trace_aggregated_results.csv",
+    ]
+    if not args.skip_analysis and all(path.exists() for path in required_analysis_inputs):
+        print("=== Paired statistics and derived summaries ===", flush=True)
+        import statistical_analysis
+
+        statistical_analysis.main(["--results-dir", str(output_dir)])
 
     if not args.skip_plots:
         print("=== Plots ===", flush=True)

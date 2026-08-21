@@ -1,6 +1,5 @@
 """Loader for a bundled, real sample of the Microsoft Azure Functions 2019
-trace (Reviewer/user request: trace-driven validation against a genuine
-public serverless trace).
+trace and deterministic selection of representative replay windows.
 
 Provenance
 ----------
@@ -19,8 +18,11 @@ Shahrad2020ServerlessWild).
 What is real vs. modeled
 -------------------------
 - Arrival PATTERN (per-minute invocation counts) for 8 real, anonymized
-  functions, taken from a genuine 90-minute window of day 1 (2019-07-15) of
-  the trace -- real data, not synthesized.
+  functions, taken from a genuine 90-minute sample of day 1 (2019-07-15) of
+  the trace -- real data, not synthesized.  The evaluation selects three
+  20-minute windows from that sample by a deterministic rule: minimum mean
+  load, maximum coefficient of variation subject to limited overlap with the
+  other selections, and maximum mean load.
 - Sub-minute arrival TIMESTAMPS are not published (the trace's native
   resolution is 1-minute buckets); this loader places each minute's
   arrivals uniformly at random within that minute, a standard, documented
@@ -52,6 +54,8 @@ reproduce a different sample from the same public archive.
 from __future__ import annotations
 
 import csv
+import statistics
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List
 
@@ -64,6 +68,36 @@ INVOCATIONS_CSV = DATA_DIR / "azure_functions_2019_sample_invocations.csv"
 DURATIONS_CSV = DATA_DIR / "azure_functions_2019_sample_durations.csv"
 
 COLD_START_TO_EXEC_RATIO = 2.6  # mid-point of this paper's 2-4x range (Table II)
+SOURCE_DAY = 1
+SOURCE_SAMPLE_START_MINUTE = 800
+REPRESENTATIVE_WINDOW_LENGTH = 20
+MAX_WINDOW_OVERLAP_MINUTES = 5
+
+
+@dataclass(frozen=True)
+class TraceWindow:
+    """A deterministic contiguous window in the bundled 90-minute sample."""
+
+    label: str
+    start_minute: int
+    length_minutes: int
+    invocation_count: int
+    mean_rate_per_second: float
+    min_rate_per_second: float
+    max_rate_per_second: float
+    coefficient_of_variation: float
+
+    @property
+    def scenario_name(self) -> str:
+        return f"azure_trace_{self.label}"
+
+    @property
+    def absolute_start_minute(self) -> int:
+        return SOURCE_SAMPLE_START_MINUTE + self.start_minute
+
+    @property
+    def absolute_end_minute(self) -> int:
+        return self.absolute_start_minute + self.length_minutes
 
 
 def _load_duration_profiles() -> Dict[str, Dict[str, float]]:
@@ -96,18 +130,147 @@ def _load_invocation_windows() -> Dict[str, List[int]]:
     return windows
 
 
-def azure_trace_workload(seed: int, name: str = "azure_trace") -> Workload:
+def _window_overlap_minutes(first_start: int, second_start: int, length: int) -> int:
+    return max(0, min(first_start + length, second_start + length) - max(first_start, second_start))
+
+
+def representative_trace_windows() -> Dict[str, TraceWindow]:
+    """Select low/moderate, bursty, and sustained-high windows from real data.
+
+    Every possible contiguous 20-minute window in the bundled 90-minute sample
+    is scored using aggregate invocation counts across the selected functions.
+    ``low`` is the minimum-mean window and ``high`` the maximum-mean window.
+    ``bursty`` is the remaining window with the largest coefficient of
+    variation whose overlap with each of the other two is at most five minutes.
+    Ties are broken by the earliest start minute.  No trace values are altered.
+    """
+
+    invocation_windows = _load_invocation_windows()
+    minute_count = len(next(iter(invocation_windows.values())))
+    aggregate_counts = [
+        sum(counts[minute] for counts in invocation_windows.values())
+        for minute in range(minute_count)
+    ]
+    length = REPRESENTATIVE_WINDOW_LENGTH
+    candidates = []
+    for start in range(0, minute_count - length + 1):
+        values = aggregate_counts[start : start + length]
+        mean_count = statistics.fmean(values)
+        cv = statistics.pstdev(values) / mean_count if mean_count > 0.0 else 0.0
+        candidates.append(
+            {
+                "start": start,
+                "invocations": sum(values),
+                "mean_count": mean_count,
+                "min_count": min(values),
+                "max_count": max(values),
+                "cv": cv,
+            }
+        )
+
+    low = min(candidates, key=lambda item: (item["mean_count"], item["start"]))
+    high = max(candidates, key=lambda item: (item["mean_count"], -item["start"]))
+    burst_candidates = [
+        item
+        for item in candidates
+        if _window_overlap_minutes(item["start"], low["start"], length) <= MAX_WINDOW_OVERLAP_MINUTES
+        and _window_overlap_minutes(item["start"], high["start"], length) <= MAX_WINDOW_OVERLAP_MINUTES
+    ]
+    if not burst_candidates:
+        raise ValueError("No representative burst window satisfies the overlap constraint")
+    bursty = max(burst_candidates, key=lambda item: (item["cv"], -item["start"]))
+
+    def make(label: str, item: dict) -> TraceWindow:
+        return TraceWindow(
+            label=label,
+            start_minute=int(item["start"]),
+            length_minutes=length,
+            invocation_count=int(item["invocations"]),
+            mean_rate_per_second=float(item["mean_count"] / 60.0),
+            min_rate_per_second=float(item["min_count"] / 60.0),
+            max_rate_per_second=float(item["max_count"] / 60.0),
+            coefficient_of_variation=float(item["cv"]),
+        )
+
+    return {
+        "low": make("low", low),
+        "bursty": make("bursty", bursty),
+        "high": make("high", high),
+    }
+
+
+def azure_trace_window_manifest() -> List[dict]:
+    """Machine-readable provenance and mapping for every evaluated window."""
+
+    invocation_windows = _load_invocation_windows()
+    selected_functions = len(invocation_windows)
+    rows = []
+    for window in representative_trace_windows().values():
+        active_functions = sum(
+            1
+            for counts in invocation_windows.values()
+            if sum(counts[window.start_minute : window.start_minute + window.length_minutes]) > 0
+        )
+        rows.append(
+            {
+                "scenario": window.scenario_name,
+                "trace_source": "Microsoft Azure Functions 2019 public trace, day 1",
+                "source_sample_interval": "day 1 minutes 800-890",
+                "selection_method": (
+                    "all contiguous 20-minute windows; minimum mean (low), maximum CV with <=5-minute "
+                    "overlap (bursty), maximum mean (high); earliest-start tie break"
+                ),
+                "relative_start_minute": window.start_minute,
+                "relative_end_minute_exclusive": window.start_minute + window.length_minutes,
+                "absolute_start_minute": window.absolute_start_minute,
+                "absolute_end_minute_exclusive": window.absolute_end_minute,
+                "duration_minutes": window.length_minutes,
+                "selected_functions": selected_functions,
+                "active_functions": active_functions,
+                "invocations": window.invocation_count,
+                "mean_rate_per_second": window.mean_rate_per_second,
+                "min_rate_per_second": window.min_rate_per_second,
+                "max_rate_per_second": window.max_rate_per_second,
+                "minute_count_cv": window.coefficient_of_variation,
+                "preprocessing_downsampling": (
+                    "none: every published per-minute invocation count is preserved; only deterministic window slicing"
+                ),
+                "simulator_mapping": (
+                    "published minute counts -> seeded uniform within-minute timestamps; per-function Gamma execution "
+                    "fit from published mean/IQR; synthetic cold-start duration at 2.6x mean execution; one request per invocation"
+                ),
+            }
+        )
+    return rows
+
+
+def azure_trace_workload(seed: int, name: str = "azure_trace", window_label: str | None = None) -> Workload:
     """Build a Workload from the bundled real Azure Functions 2019 sample.
 
-    Duration is fixed at the sample's real window length (90 minutes = 5400s)
-    -- this is a genuine trace replay, not a scenario with tunable
-    duration/rate like the synthetic scenarios in workloads.py, so this
-    function (unlike the others) does not take a `duration` parameter.
+    ``window_label`` selects one of the representative 20-minute windows.
+    Omitting it retains the full 90-minute sample for backward compatibility.
+    This is a genuine trace replay, not a tunable synthetic workload.
     """
 
     duration_profiles = _load_duration_profiles()
     invocation_windows = _load_invocation_windows()
-    minute_count = len(next(iter(invocation_windows.values())))
+    if window_label is None and name.startswith("azure_trace_"):
+        window_label = name.removeprefix("azure_trace_")
+    if window_label is None:
+        start_minute = 0
+        minute_count = len(next(iter(invocation_windows.values())))
+        window_description = "full bundled sample"
+    else:
+        windows = representative_trace_windows()
+        if window_label not in windows:
+            raise ValueError(f"Unknown Azure trace window: {window_label}")
+        selected = windows[window_label]
+        start_minute = selected.start_minute
+        minute_count = selected.length_minutes
+        window_description = (
+            f"representative {window_label} window, day {SOURCE_DAY}, "
+            f"minutes {selected.absolute_start_minute}-{selected.absolute_end_minute}"
+        )
     total_duration = float(minute_count * 60)
 
     rng = np.random.default_rng(seed)
@@ -126,8 +289,9 @@ def azure_trace_workload(seed: int, name: str = "azure_trace") -> Workload:
 
     invocations: List[Invocation] = []
     invocation_id = 0
-    for fid, counts in invocation_windows.items():
+    for fid, all_counts in invocation_windows.items():
         profile = function_profiles[fid]
+        counts = all_counts[start_minute : start_minute + minute_count]
         for minute_index, count in enumerate(counts):
             if count <= 0:
                 continue
@@ -173,8 +337,8 @@ def azure_trace_workload(seed: int, name: str = "azure_trace") -> Workload:
         duration=total_duration,
         description=(
             f"Real Azure Functions 2019 trace replay: {len(function_profiles)} functions "
-            f"(HTTP/queue/event/timer/storage triggers), {minute_count}-minute window "
-            f"(day 1, minutes 800-890), {len(invocations)} invocations. "
+            f"(HTTP/queue/event/orchestration/storage triggers), {minute_count}-minute {window_description}, "
+            f"{len(invocations)} invocations. No invocation-count downsampling. "
             f"Cold-start time is modeled (not in the source dataset); everything else "
             f"is derived from the real per-function invocation counts and duration percentiles."
         ),

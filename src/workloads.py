@@ -459,7 +459,7 @@ def build_named_workload(name: str, duration: float, seed: int) -> Workload:
             seed=seed,
             name=name,
         )
-    if name == "azure_trace":
+    if name == "azure_trace" or name.startswith("azure_trace_"):
         from .azure_trace import azure_trace_workload
 
         return azure_trace_workload(seed=seed, name=name)

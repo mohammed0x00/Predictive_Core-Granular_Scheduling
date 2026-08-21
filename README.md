@@ -1,8 +1,8 @@
-# PCGS Serverless Scheduling Simulator
+# PCG-S Serverless Scheduling Simulator
 
 A discrete-event serverless computing simulator for evaluating CPU-core-aware scheduling strategies, warm container management, cold-start mitigation, and multi-tenant workload behavior.
 
-This simulator was developed to evaluate the **Predictive CPU-core Guided Scheduling (PCGS)** strategy against multiple baseline schedulers under realistic serverless workloads and burst scenarios.
+This simulator evaluates **Predictive Core-Granular Scheduling (PCG-S)** against conventional and predictive baselines under synthetic and Azure trace-driven workloads.
 
 ---
 
@@ -35,6 +35,10 @@ This simulator was developed to evaluate the **Predictive CPU-core Guided Schedu
 ├── experiments/
 │   ├── experiment_config.yaml   # reference/documentation of CLI defaults
 │   ├── run_all_experiments.py   # main/ablation/realism/sensitivity/2D-sweep orchestration
+│   ├── flash_wave_analysis.py    # reproducible per-wave flash-crowd table
+│   ├── scheduler_overhead.py     # actual wall-clock decision-overhead/scalability benchmark
+│   ├── statistical_analysis.py   # paired CIs/effect sizes, ablation deltas, generalization summary
+│   ├── top_up_repetitions.py     # reproducible N=100-200 high-variance-cell top-ups
 │   ├── generate_plots.py        # every figure in the paper; see its module docstring
 │   │                             # for the full figure -> input CSV -> output PNG manifest
 │   └── prototype_validation.py  # real-process trace-driven validation
@@ -49,7 +53,7 @@ This simulator was developed to evaluate the **Predictive CPU-core Guided Schedu
 │   ├── models.py
 │   ├── schedulers.py      # RR/LL/RA/SWP/HHP/MPC/PCG-S + 4 PCG-S ablations
 │   ├── simulator.py
-│   ├── azure_trace.py     # loads data/*.csv into a Workload (real trace replay)
+│   ├── azure_trace.py     # selects/loads 3 representative real-trace windows
 │   ├── utils.py
 │   └── workloads.py       # 10 synthetic scenarios + azure_trace
 │
@@ -59,7 +63,8 @@ This simulator was developed to evaluate the **Predictive CPU-core Guided Schedu
 │   ├── test_schedulers.py
 │   ├── test_workloads.py
 │   ├── test_azure_trace.py
-│   └── test_prototype_and_sweeps.py
+│   ├── test_prototype_and_sweeps.py
+│   └── test_overhead_and_statistics.py
 │
 ├── results/    # CSVs (generated; see "Reproducing everything" below)
 ├── plots/      # PNGs (generated; see generate_plots.py's manifest)
@@ -112,9 +117,9 @@ The simulator models:
 
 ---
 
-## PCGS Scheduling Strategy
+## PCG-S Scheduling Strategy
 
-The PCGS scheduler combines:
+The PCG-S scheduler combines:
 
 - Predictive workload estimation
 - CPU-core-aware placement
@@ -144,22 +149,22 @@ while maximizing:
 - Python 3.10+
 - pip
 
-### Clone Repository
+### Open the project
 
-```bash
-git clone https://github.com/your-username/pcgs-serverless-simulator.git
-cd pcgs-serverless-simulator
-```
+Extract the delivered project ZIP and change into its top-level directory.
 
 ### Install Dependencies
 
 ```bash
-pip install numpy pandas matplotlib pyyaml pytest
+python -m venv .venv
+source .venv/bin/activate                  # Windows: .venv\Scripts\activate
+python -m pip install --upgrade pip
+python -m pip install -r requirements.txt
 ```
 
-(`pandas` and `pyyaml` are not required by the core simulator/experiment
-code but are commonly useful for inspecting the CSV/YAML outputs; the
-hard requirements are `numpy` and `matplotlib`.)
+The standard-library `unittest` runner is sufficient for the test suite.
+`scipy` is used only by the paired statistical analysis; the simulator itself
+requires `numpy`, and figure generation requires `matplotlib`.
 
 ---
 
@@ -173,7 +178,7 @@ regenerated from the CSVs without re-running any simulation.
 ### 1. Run tests
 
 ```bash
-python -m pytest tests/ -q
+python -m unittest discover -s tests -v
 ```
 
 ### 2. Main comparison (7 schedulers x 10 scenarios)
@@ -187,6 +192,23 @@ Writes `results/raw_results.csv` and `results/aggregated_results.csv`
 there is no separate "predictive baselines" command; they are part of the
 main battery by design, see paper Sec. IV-B).
 
+Reproduce the targeted top-ups for the three P99 cells whose SEM remained
+above 0.5 s at N=40 (idempotent; it adds only missing run IDs):
+
+```bash
+python experiments/top_up_repetitions.py --battery main
+```
+
+Reproduce the paper's per-wave flash-crowd table from invocation-level
+simulator output using the first eight main-battery seeds:
+
+```bash
+python experiments/flash_wave_analysis.py --output-dir results
+```
+
+This writes `results/flash_wave_raw_results.csv` and
+`results/flash_wave_aggregated_results.csv`.
+
 ### 3. Ablation study (PCG-S + 4 single-component ablations)
 
 ```bash
@@ -194,6 +216,12 @@ python experiments/run_all_experiments.py --skip-main --skip-realism \
     --skip-realism-decomp --skip-sensitivity --skip-2d-sweeps --skip-plots
 ```
 Writes `results/ablation_raw_results.csv` / `ablation_aggregated_results.csv`.
+
+Reproduce the four targeted multi-tenant ablation top-ups:
+
+```bash
+python experiments/top_up_repetitions.py --battery ablation
+```
 
 ### 4. Realism-impact battery (idealized vs. realistic, all-vs-all)
 
@@ -234,7 +262,7 @@ Writes `results/prototype_spawn_overhead.csv` and
 exactly what this does and does not validate (it is **not** Knative,
 OpenFaaS, or a real serverless deployment).
 
-### 8. Real trace-driven validation (Azure Functions 2019)
+### 8. Multi-window real trace-driven validation (Azure Functions 2019)
 
 The bundled sample in `data/` is already real, downloaded, verified data --
 you do not need network access to use it. To reproduce it from scratch
@@ -244,22 +272,56 @@ you do not need network access to use it. To reproduce it from scratch
 python scripts/fetch_azure_trace.py           # re-derives data/*.csv from the public archive
 ```
 
-To run the scheduler comparison against it (~4 minutes wall-clock per
-repetition; the script below runs 1):
+`src/azure_trace.py::representative_trace_windows` scores every contiguous
+20-minute window in the bundled 90-minute sample and deterministically selects
+the minimum-mean (low/moderate), maximum-CV with limited overlap (bursty), and
+maximum-mean (sustained-high) windows. It preserves every published invocation
+count. First run N=5 over all three windows and all seven schedulers:
 
 ```bash
 python experiments/run_all_experiments.py --skip-main --skip-ablation \
     --skip-realism --skip-realism-decomp --skip-sensitivity --skip-2d-sweeps \
-    --skip-plots --run-azure-trace --azure-trace-repetitions 1
+    --skip-plots --run-azure-trace --azure-trace-repetitions 5
 ```
 Writes `results/azure_trace_raw_results.csv` /
-`azure_trace_aggregated_results.csv`. The paper's reported N=5 result can be
-reproduced by running the command above 5 times with `--base-seed` left at
-its default (each run advances the seed automatically) or by increasing
-`--azure-trace-repetitions` in one call if your environment allows longer
-single invocations.
+`azure_trace_aggregated_results.csv` and
+`azure_trace_window_manifest.csv`. The manifest records source, selection
+method, exact intervals, function and invocation counts, downsampling status,
+and simulator mapping.
 
-### 9. Regenerate every figure in the paper
+The low/moderate and bursty windows remain at N=5. Reproduce the paper's
+complete paired top-up of the sustained-high window to N=12 (all seven
+schedulers, rather than RR alone) with:
+
+```bash
+python experiments/top_up_repetitions.py --battery azure
+```
+
+### 9. Actual scheduler overhead and scalability
+
+```bash
+python experiments/scheduler_overhead.py --output-dir results
+```
+
+This performs 12 repetitions at 8, 16, 32, 64, and 128 cores and 1, 8, 32,
+and 64 functions for RR, LL, HHP, MPC, and PCG-S. A measured decision is the
+actual Python wall-clock time around `advance_control + select_core`; therefore
+forecast/provisioning control work appears in predictive schedulers' upper
+tail. Outputs include raw and aggregate CSVs with mean/p95/p99 and uncertainty,
+plus `scheduler_overhead_environment.txt`. This is a host microbenchmark, not
+a production FaaS control-plane measurement.
+
+### 10. Paired statistics and derived summaries
+
+```bash
+python experiments/statistical_analysis.py --results-dir results
+```
+
+Generates paired confidence intervals, Cohen's dz, focused paired t-tests,
+four-metric ablation changes relative to full PCG-S, and the synthetic-vs-Azure
+generalization summary. Pairing keys are `(scenario, run_id, seed)`.
+
+### 11. Regenerate every experimental figure in the paper
 
 ```bash
 python experiments/generate_plots.py
@@ -275,10 +337,16 @@ paper without a corresponding entry there.
 ```bash
 python experiments/run_all_experiments.py            # main + ablation + realism +
                                                        # realism-decomp + sensitivity + 2D + plots
+python experiments/top_up_repetitions.py --battery main
+python experiments/top_up_repetitions.py --battery ablation
+python experiments/flash_wave_analysis.py --output-dir results
 python experiments/prototype_validation.py            # + real-process prototype
 python experiments/run_all_experiments.py --skip-main --skip-ablation --skip-realism \
     --skip-realism-decomp --skip-sensitivity --skip-2d-sweeps --run-azure-trace \
-    --azure-trace-repetitions 5                        # + real-trace battery (slow: ~20 min)
+    --azure-trace-repetitions 5                        # + 3-window real-trace battery
+python experiments/top_up_repetitions.py --battery azure
+python experiments/scheduler_overhead.py --output-dir results
+python experiments/statistical_analysis.py --results-dir results
 python experiments/generate_plots.py                   # regenerate all figures from final CSVs
 ```
 
@@ -345,7 +413,9 @@ comparison and the realism decomposition.
 | `core_constrained` | Limited CPU-core environment (runs on a 2-node x 3-core cluster) |
 | `flash_crowd` | Three short, extreme-amplitude bursts ($10\times$ baseline) |
 | `mixed_sla` | Latency-critical (0.5s SLA) + batch-tolerant (5.0s SLA) traffic classes |
-| `azure_trace` | Real Microsoft Azure Functions 2019 trace replay (8 real functions, 90-min window; runs on a 7-node x 5-core cluster with a larger per-node memory budget -- see paper Sec. VI-E for why) |
+| `azure_trace_low` | Real Azure trace; selected 20-minute minimum-mean window |
+| `azure_trace_bursty` | Real Azure trace; selected 20-minute maximum-variability window with limited overlap |
+| `azure_trace_high` | Real Azure trace; selected 20-minute maximum-mean window |
 
 ---
 
@@ -354,12 +424,11 @@ comparison and the realism decomposition.
 This project produces four categorically different kinds of evidence, and
 the paper is careful to label every result with which one it is:
 
-1. **Synthetic discrete-event simulation** (10 scenarios in the table
-   above except `azure_trace`) -- arrival processes and service-time
+1. **Synthetic discrete-event simulation** (the 10 non-Azure scenarios) -- arrival processes and service-time
    distributions are generated from parametric models (Poisson /
    inhomogeneous-Poisson arrivals, Gamma execution/cold-start times); this
    is the primary evaluation vehicle for statistical power (N=40-200).
-2. **Trace-driven simulation** (`azure_trace` scenario) -- the same
+2. **Azure trace-driven simulation** (the three `azure_trace_*` scenarios) -- the same
    discrete-event simulator, but arrival timing and execution-time
    distributions are taken from real, published Azure Functions 2019 data
    rather than a parametric model; cold-start time still uses this paper's
@@ -385,7 +454,8 @@ The simulator collects detailed execution statistics including:
 | P99 Latency | 99th percentile latency |
 | Waiting Time | Queueing delay before execution |
 | Cold Start Ratio | Percentage of cold starts |
-| Scheduler Overhead | Scheduling decision overhead |
+| Modeled scheduler overhead | Deterministic simulator latency term from configured complexity coefficients |
+| Actual scheduler-hook overhead | `perf_counter_ns` microbenchmark of `advance_control + select_core` |
 | Resource Utilization | CPU utilization across cores |
 | Idle Warm Cost | Cost of maintaining idle warm containers |
 | Throughput | Completed invocations over time |
@@ -404,13 +474,10 @@ Simulation outputs are exported to CSV files and traces including:
 
 Example output directories:
 
-```text
-results/
-├── aggregated_metrics.csv
-├── invocation_metrics.csv
-├── warm_pool_trace.csv
-└── arrival_rate_trace.csv
-```
+See the input/output manifest at the top of
+`experiments/generate_plots.py`; it maps every paper graph to its generating
+function, input CSV(s), and output PNG. No experimental paper graph is edited
+manually.
 
 ---
 
@@ -419,7 +486,7 @@ results/
 Run the unit tests using:
 
 ```bash
-pytest tests/
+python -m unittest discover -s tests -v
 ```
 
 The testing suite validates:
@@ -428,6 +495,8 @@ The testing suite validates:
 - Metric calculations
 - Workload generation
 - Simulation consistency
+- Azure-window provenance and deterministic selection
+- Scheduler-overhead aggregation and paired-statistics calculations
 
 ---
 
@@ -449,10 +518,11 @@ This simulator can be used for:
 
 The simulator supports reproducible experiments through:
 
-- Fixed random seeds
-- YAML-based configuration
+- Base seed 252 and deterministic per-scenario/per-run seed derivation
+- `experiment_config.yaml` plus documented CLI defaults
 - Deterministic workload generation
 - Automated batch execution
+- Common random numbers across schedulers, enabling paired analysis
 
 ---
 
@@ -518,4 +588,3 @@ This project was inspired by modern serverless scheduling challenges including:
 - Predictive autoscaling
 - Resource-aware scheduling
 - Multi-tenant serverless orchestration
-

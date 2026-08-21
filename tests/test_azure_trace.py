@@ -1,6 +1,10 @@
 import unittest
 
-from src.azure_trace import azure_trace_workload
+from src.azure_trace import (
+    azure_trace_window_manifest,
+    azure_trace_workload,
+    representative_trace_windows,
+)
 from src.workloads import build_named_workload
 
 
@@ -31,6 +35,28 @@ class AzureTraceTests(unittest.TestCase):
         workload = build_named_workload("azure_trace", duration=120.0, seed=3)
         self.assertEqual(workload.name, "azure_trace")
         self.assertGreater(len(workload.invocations), 0)
+
+    def test_representative_windows_cover_three_load_regimes(self):
+        windows = representative_trace_windows()
+        self.assertEqual(set(windows), {"low", "bursty", "high"})
+        self.assertLess(windows["low"].mean_rate_per_second, windows["high"].mean_rate_per_second)
+        self.assertGreater(
+            windows["bursty"].coefficient_of_variation,
+            windows["low"].coefficient_of_variation,
+        )
+        for label, expected in windows.items():
+            workload = build_named_workload(f"azure_trace_{label}", duration=120.0, seed=9)
+            self.assertEqual(workload.duration, expected.length_minutes * 60.0)
+            self.assertEqual(len(workload.invocations), expected.invocation_count)
+
+    def test_window_manifest_matches_trace_workloads(self):
+        manifest = azure_trace_window_manifest()
+        self.assertEqual(len(manifest), 3)
+        for row in manifest:
+            workload = build_named_workload(row["scenario"], duration=120.0, seed=11)
+            self.assertEqual(row["invocations"], len(workload.invocations))
+            self.assertEqual(row["selected_functions"], len(workload.function_profiles))
+            self.assertIn("none", row["preprocessing_downsampling"])
 
 
 if __name__ == "__main__":

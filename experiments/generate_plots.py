@@ -29,6 +29,9 @@ or edited after generation):
   Realism decomposition (individual)      plot_realism_decomposition     results/realism_decomposition_aggregated_results.csv plots/realism_decomposition.png
   Azure trace: P99                        plot_p99_latency                results/azure_trace_aggregated_results.csv           plots/azure_trace_p99_comparison.png
   Azure trace: cold-start                 plot_cold_start_ratio           results/azure_trace_aggregated_results.csv           plots/azure_trace_cold_start_comparison.png
+  Azure trace: all four metrics            plot_azure_trace_comparison     results/azure_trace_aggregated_results.csv           plots/azure_trace_comparison.png
+  Synthetic vs Azure generalization        plot_generalization             results/synthetic_azure_generalization.csv           plots/synthetic_azure_generalization.png
+  Actual scheduler overhead/scalability    plot_scheduler_overhead          results/scheduler_overhead_results.csv               plots/scheduler_overhead_scalability.png
   Prototype vs. simulator                 plot_prototype_validation      results/prototype_validation_results.csv             plots/prototype_validation.png
 
 Every *_aggregated_results.csv above is itself produced from the matching
@@ -92,6 +95,9 @@ SCENARIO_LABELS = {
     "core_constrained": "core constrained",
     "flash_crowd": "flash crowd",
     "mixed_sla": "mixed SLA",
+    "azure_trace_low": "Azure low/moderate",
+    "azure_trace_bursty": "Azure bursty",
+    "azure_trace_high": "Azure sustained high",
 }
 
 plt.rcParams.update(
@@ -370,6 +376,83 @@ def plot_ablation(ablation_rows, scenarios, path: Path) -> None:
     _save(fig, path)
 
 
+def plot_azure_trace_comparison(rows, scenarios, schedulers, path: Path) -> None:
+    """Four required metrics over all representative Azure windows."""
+
+    fig, axes = plt.subplots(2, 2, figsize=(9.0, 6.3))
+    panels = [
+        (axes[0][0], "p99_latency_mean", "p99_latency_sem", 1.0, "P99 latency (s)", "(a) P99 latency"),
+        (axes[0][1], "cold_start_ratio_mean", None, 100.0, "Cold-start ratio (%)", "(b) Cold starts"),
+        (axes[1][0], "sla_violation_rate_mean", None, 100.0, "SLA violation rate (%)", "(c) SLA violations"),
+        (axes[1][1], "idle_warm_container_cost_mean", None, 1.0, "Idle warm cost ($)", "(d) Idle/warm cost"),
+    ]
+    for ax, metric, error, scale, ylabel, title in panels:
+        _grouped_bar(ax, rows, scenarios, schedulers, metric, scale=scale, err_metric=error)
+        ax.set_ylabel(ylabel, fontsize=8)
+        ax.set_title(title, fontsize=9)
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=7, fontsize=7.2, bbox_to_anchor=(0.5, 1.04))
+    fig.suptitle("Microsoft Azure Functions trace: three representative windows", y=1.075, fontsize=10)
+    _save(fig, path)
+
+
+def plot_generalization(rows: List[Dict[str, str]], path: Path) -> None:
+    subset = [row for row in rows if row["metric"] == "p99_latency"]
+    domains = ["synthetic_all", "azure_trace_low", "azure_trace_bursty", "azure_trace_high"]
+    groups = ["best_conventional", "best_predictive"]
+    labels = ["Synthetic\n(all 10)", "Azure\nlow", "Azure\nbursty", "Azure\nhigh"]
+    fig, ax = plt.subplots(figsize=(6.2, 3.5))
+    x = np.arange(len(domains))
+    width = 0.36
+    for index, (group, label, color) in enumerate(
+        [(groups[0], "vs. best conventional", "#0072B2"), (groups[1], "vs. best predictive", "#D55E00")]
+    ):
+        values = []
+        for domain in domains:
+            match = next(row for row in subset if row["domain"] == domain and row["comparator_group"] == group)
+            values.append(_f(match, "pcgs_percent_change"))
+        ax.bar(x + (index - 0.5) * width, values, width=width * 0.92, label=label, color=color)
+    ax.axhline(0.0, color="#333333", linewidth=0.8)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels)
+    ax.set_ylabel("PCG-S P99 change vs. group best (%)")
+    ax.set_title("Synthetic-to-Azure generalization (negative favors PCG-S)")
+    ax.legend(fontsize=8)
+    _save(fig, path)
+
+
+def plot_scheduler_overhead(rows: List[Dict[str, str]], path: Path) -> None:
+    schedulers = ["round_robin", "least_loaded", "hint_prewarming", "mpc_scheduler", "pcg_s"]
+    fig, axes = plt.subplots(2, 2, figsize=(8.6, 6.3), sharey=False)
+
+    def panel(ax, dimension: str, fixed_key: str, fixed_value: int, metric: str, title: str) -> None:
+        subset = [row for row in rows if int(float(row[fixed_key])) == fixed_value]
+        for scheduler in schedulers:
+            items = sorted(
+                [row for row in subset if row["scheduler"] == scheduler],
+                key=lambda row: _f(row, dimension),
+            )
+            ax.plot(
+                [_f(row, dimension) for row in items],
+                [_f(row, metric) for row in items],
+                marker="o", markersize=3.2, linewidth=1.2,
+                color=COLORS.get(scheduler), label=LABELS.get(scheduler, scheduler),
+            )
+        ax.set_yscale("log")
+        ax.set_xlabel("Total cores" if dimension == "total_cores" else "Serverless functions")
+        ax.set_ylabel("Decision time (us, log scale)")
+        ax.set_title(title, fontsize=9)
+
+    panel(axes[0][0], "total_cores", "num_functions", 32, "mean_decision_us", "(a) Mean vs. cores (32 functions)")
+    panel(axes[0][1], "total_cores", "num_functions", 32, "p99_decision_us", "(b) P99 vs. cores (32 functions)")
+    panel(axes[1][0], "num_functions", "total_cores", 64, "mean_decision_us", "(c) Mean vs. functions (64 cores)")
+    panel(axes[1][1], "num_functions", "total_cores", 64, "p99_decision_us", "(d) P99 vs. functions (64 cores)")
+    handles, labels = axes[0][0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="upper center", ncol=5, fontsize=7.5, bbox_to_anchor=(0.5, 1.03))
+    fig.suptitle("Actual Python scheduler-hook overhead and scalability", y=1.065, fontsize=10)
+    _save(fig, path)
+
+
 def plot_realism_impact(realism_rows, scenarios, schedulers, path: Path) -> None:
     fig, axes = plt.subplots(1, 2, figsize=(9.0, 3.4), sharey=False)
     for ax, regime, title in [(axes[0], "idealized", "(a) Idealized simulator"), (axes[1], "realistic", "(b) Realistic simulator")]:
@@ -476,10 +559,27 @@ def generate_all(results_dir: Path, plots_dir: Path) -> None:
 
     azure_path = results_dir / "azure_trace_aggregated_results.csv"
     if azure_path.exists():
+        from run_all_experiments import AZURE_TRACE_SCENARIOS
+
         rows_azure = read_csv(azure_path)
-        plot_p99_latency(rows_azure, ["azure_trace"], main_schedulers, plots_dir / "azure_trace_p99_comparison.png")
-        plot_cold_start_ratio(rows_azure, ["azure_trace"], main_schedulers, plots_dir / "azure_trace_cold_start_comparison.png")
-        print("  wrote azure_trace_p99_comparison.png, azure_trace_cold_start_comparison.png")
+        all_schedulers = [
+            "round_robin", "least_loaded", "reactive_autoscaling", "static_warm_pool",
+            "hint_prewarming", "mpc_scheduler", "pcg_s",
+        ]
+        plot_p99_latency(rows_azure, AZURE_TRACE_SCENARIOS, all_schedulers, plots_dir / "azure_trace_p99_comparison.png")
+        plot_cold_start_ratio(rows_azure, AZURE_TRACE_SCENARIOS, all_schedulers, plots_dir / "azure_trace_cold_start_comparison.png")
+        plot_azure_trace_comparison(rows_azure, AZURE_TRACE_SCENARIOS, all_schedulers, plots_dir / "azure_trace_comparison.png")
+        print("  wrote Azure trace comparison plots")
+
+    generalization_path = results_dir / "synthetic_azure_generalization.csv"
+    if generalization_path.exists():
+        plot_generalization(read_csv(generalization_path), plots_dir / "synthetic_azure_generalization.png")
+        print("  wrote synthetic_azure_generalization.png")
+
+    overhead_path = results_dir / "scheduler_overhead_results.csv"
+    if overhead_path.exists():
+        plot_scheduler_overhead(read_csv(overhead_path), plots_dir / "scheduler_overhead_scalability.png")
+        print("  wrote scheduler_overhead_scalability.png")
 
     prototype_path = results_dir / "prototype_validation_results.csv"
     if prototype_path.exists():

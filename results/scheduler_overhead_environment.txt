@@ -1,0 +1,12 @@
+python=3.12.13 (main, Aug  7 2026, 02:25:39) [Clang 22.1.3 ]
+platform=Linux-6.18.35-x86_64-with-glibc2.39
+processor=x86_64
+perf_counter=namespace(implementation='clock_gettime(CLOCK_MONOTONIC)', monotonic=True, adjustable=False, resolution=1e-09)
+schedulers=round_robin,least_loaded,hint_prewarming,mpc_scheduler,pcg_s
+core_counts=8,16,32,64,128
+function_counts=1,8,32,64
+repetitions=12
+warmup_decisions=200
+measured_decisions=500
+measurement=perf_counter_ns around advance_control plus select_core; GC disabled only during measured samples
+interpretation=actual Python implementation overhead on this host; not a production FaaS control-plane latency

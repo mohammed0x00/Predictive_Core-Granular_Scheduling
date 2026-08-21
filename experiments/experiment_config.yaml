@@ -57,6 +57,25 @@ simulation:
 # core_constrained overrides num_nodes/cores_per_node to 2/3 (6 cores) --
 # see SCENARIO_SIM_OVERRIDES in run_all_experiments.py.
 
+azure_trace:
+  source: Microsoft Azure Functions 2019 public trace, day 1
+  source_sample_interval: [800, 890]
+  representative_window_length_minutes: 20
+  representative_windows: [azure_trace_low, azure_trace_bursty, azure_trace_high]
+  repetitions: 5
+  num_nodes: 7
+  cores_per_node: 5
+  node_memory_mb: 16384
+  preprocessing_downsampling: none
+
+scheduler_overhead_benchmark:
+  schedulers: [round_robin, least_loaded, hint_prewarming, mpc_scheduler, pcg_s]
+  core_counts: [8, 16, 32, 64, 128]
+  function_counts: [1, 8, 32, 64]
+  repetitions: 12
+  warmup_decisions: 200
+  measured_decisions: 500
+
 scheduler:
   initial_warm_per_function_per_node: 1
   static_warm_per_function_per_node: 2
